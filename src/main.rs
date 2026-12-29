@@ -35,6 +35,12 @@ const ID_GITHUB: usize = 5;
 const ID_DONATE: usize = 6;
 const ID_QUIT: usize = 7;
 const ID_AUTOSTART: usize = 8;
+const ID_WHITELIST: usize = 9;
+
+const WHITELIST_HELP: &str = "# Programs to center even when their window is borderless, one per line.\r\n\
+# Use the name from Task Manager's Details tab, for example:\r\n\
+# mpv.exe\r\n\
+# The executable and title blacklists take priority over this list.\r\n";
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Task Manager records startup apps the user has switched off
@@ -93,6 +99,9 @@ fn ensure_files() {
     if !blacklist_path().exists() {
         let _ = fs::write(blacklist_path(), BLACKLIST_HELP);
     }
+    if !whitelist_path().exists() {
+        let _ = fs::write(whitelist_path(), WHITELIST_HELP);
+    }
 }
 
 struct Settings {
@@ -127,8 +136,8 @@ fn set_respect_taskbar(value: bool) {
     }
 }
 
-fn is_blacklisted_exe(name: &str) -> bool {
-    let text = fs::read_to_string(blacklist_path()).unwrap_or_default();
+fn is_listed(list: PathBuf, name: &str) -> bool {
+    let text = fs::read_to_string(list).unwrap_or_default();
     text.trim_start_matches('\u{feff}').lines().any(|line| {
         let entry = line.trim().trim_matches('"').to_lowercase();
         if entry.is_empty() || entry.starts_with('#') {
@@ -137,6 +146,10 @@ fn is_blacklisted_exe(name: &str) -> bool {
         let file = entry.rsplit(['\\', '/']).next().unwrap_or("");
         file == name || format!("{file}.exe") == name
     })
+}
+
+fn whitelist_path() -> PathBuf {
+    data_dir().join("whitelist.txt")
 }
 
 // ---------- autostart ----------
@@ -242,17 +255,22 @@ unsafe fn window_size(hwnd: HWND) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-unsafe fn center_window(hwnd: HWND) {
+unsafe fn center_window(hwnd: HWND, forced: bool) {
     if IsZoomed(hwnd) != 0 {
         return;
     }
     let (w, h) = window_size(hwnd);
-    if w <= 0 || h <= 0 || is_borderless(hwnd) {
+    if w <= 0 || h <= 0 || (!forced && is_borderless(hwnd)) {
         return;
     }
     let mut info: MONITORINFO = mem::zeroed();
     info.cbSize = mem::size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+        return;
+    }
+    // A borderless window filling the screen is fullscreen: moving it would break that
+    let screen = info.rcMonitor;
+    if is_borderless(hwnd) && w >= screen.right - screen.left && h >= screen.bottom - screen.top {
         return;
     }
     let respect = SETTINGS.with_borrow(|s| s.respect_taskbar);
@@ -287,10 +305,11 @@ unsafe extern "system" fn on_timer(_: HWND, _: u32, id: usize, _: u32) {
     let title = window_title(hwnd);
     let ignored = DEFAULT_IGNORE_TITLES.contains(&title.as_str())
         || SETTINGS.with_borrow(|s| s.titles.contains(&title));
-    if ignored || is_blacklisted_exe(&process_name(hwnd)) {
+    let exe = process_name(hwnd);
+    if ignored || is_listed(blacklist_path(), &exe) {
         return;
     }
-    center_window(hwnd);
+    center_window(hwnd, is_listed(whitelist_path(), &exe));
     if first {
         schedule(key, 350, false); // some apps restore their old position late
     }
@@ -372,6 +391,7 @@ unsafe fn show_menu(hwnd: HWND) {
     add_item(menu, MF_POPUP, mode as usize, "Centering mode");
     add_item(menu, MF_STRING, ID_EXE_LIST, "Edit executable blacklist");
     add_item(menu, MF_STRING, ID_TITLE_LIST, "Edit window title blacklist");
+    add_item(menu, MF_STRING, ID_WHITELIST, "Edit executable whitelist");
     add_item(menu, MF_STRING, ID_GITHUB, "Github Repo");
     add_item(menu, MF_STRING, ID_DONATE, "Donate");
     let autostart = autostart_enabled();
@@ -391,6 +411,7 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_EXE_LIST => edit(blacklist_path()),
         ID_TITLE_LIST => edit(config_path()),
+        ID_WHITELIST => edit(whitelist_path()),
         ID_GITHUB => open("https://github.com/red9350/Center-Windows_rust"),
         ID_DONATE => open("https://www.paypal.com/paypalme/basigraphics"),
         ID_AUTOSTART => set_autostart(!autostart),
